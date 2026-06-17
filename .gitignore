@@ -1,0 +1,21 @@
+# Entorno virtual (se recrea en cada PC, NO se sube)
+venv/
+.venv/
+
+# Cache de Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs y temporales del proyecto
+error_log.txt
+mic_preview.png
+
+# Modelos de Whisper (se descargan solos la primera vez, pesan mucho)
+*.bin
+models/
+
+# Cosas del sistema operativo
+Thumbs.db
+desktop.ini
+.DS_Store
