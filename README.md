@@ -8,7 +8,7 @@ Lo mejor: **es 100% local y privado**. Tu voz nunca sale de tu computador, no se
 
 ## ✨ ¿Qué hace?
 
-- **Atajo global `Ctrl + Alt + H`**: lo aprietas en cualquier parte y empieza a escuchar.
+- **Atajo global `F8`**: lo aprietas en cualquier parte y empieza a escuchar.
 - Lo aprietas de nuevo: corta, transcribe y **pega el texto donde esté tu cursor**.
 - Vive discreto en la **bandeja del sistema** (al lado del reloj), con su icono de micrófono.
 - Transcribe en **español** (y otros idiomas) con muy buena precisión, incluyendo acentos y puntuación.
@@ -68,8 +68,8 @@ venv\Scripts\python.exe app.py
 
 1. Lanza la app y espera a que aparezca el **icono de micrófono** en la bandeja del sistema.
 2. Pon el cursor donde quieras escribir (Word, navegador, chat, lo que sea).
-3. Aprieta **`Ctrl + Alt + H`** → aparece el cartel **🎙️ Grabando...** → habla.
-4. Aprieta **`Ctrl + Alt + H`** de nuevo → transcribe y **pega el texto solo**.
+3. Aprieta **`F8`** → aparece el cartel **🎙️ Grabando...** → habla.
+4. Aprieta **`F8`** de nuevo → transcribe y **pega el texto solo**.
 5. Para cerrar: clic derecho en el icono de la bandeja → **Salir** (o `Ctrl + Alt + Q`).
 
 ---
@@ -114,6 +114,7 @@ Funciona, pero la transcripción será bastante más lenta. Para CPU se recomien
 - **Error `cublas64_12.dll is not found or cannot be loaded`**: faltan las librerías CUDA o no están en el PATH. El código ya las agrega automáticamente desde el venv; asegúrate de haber instalado el `requirements.txt` completo.
 - **Whisper inventa frases como "Gracias por ver el video" con el silencio**: es una alucinación conocida del modelo; ya está mitigada con el filtro de voz (`vad_filter=True`).
 - **La app no arranca y no ves el error**: corre `iniciar.bat` (muestra la consola) o revisa el archivo `error_log.txt`.
+- **Se cierra sola de vez en cuando**: algunos crashes nativos de CUDA (*access violation*) no se pueden atrapar desde Python. Para eso está el **vigilante** (`vigilante.py`): lanza la app y, si se cae sola, la **vuelve a levantar al tiro**. Solo distingue un cierre a propósito (Ctrl+Alt+Q) de un crash mediante un marcador en disco, así que un crash nunca lo confunde. Lánzalo con `pythonw.exe vigilante.py` en vez de `app.py` directo.
 
 ---
 

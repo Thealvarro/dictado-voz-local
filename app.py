@@ -1,7 +1,7 @@
 """
 Dictado por voz local con atajo global.
-- Ctrl + H  -> empieza a grabar
-- Ctrl + H  -> corta, transcribe con la GPU y pega el texto donde este el cursor
+- F8  -> empieza a grabar
+- F8  -> corta, transcribe con la GPU y pega el texto donde este el cursor
 - Ctrl + Alt + Q -> cierra la app
 
 Transcripcion 100% local con faster-whisper sobre la GPU (RTX 3060).
@@ -11,6 +11,50 @@ import sys
 import time
 import queue
 import threading
+import datetime
+import faulthandler
+
+# --- Log de errores (compartido por todos los hilos) ---
+# Como corremos con pythonw (sin consola), cualquier crash se va al vacio.
+# Aqui dejamos rastro de TODO: excepciones de Python en cualquier hilo.
+RUTA_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "error_log.txt")
+
+# Marcador de "cierre intencional". Lo escribimos SOLO al salir a proposito
+# (Ctrl+Alt+Q o menu de la bandeja). El vigilante lo lee para saber si debe
+# revivir la app: si NO existe, fue un crash y la vuelve a levantar.
+RUTA_MARCADOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cierre_limpio.flag")
+
+
+def marcar_cierre_limpio():
+    """Deja en disco la senal de que el cierre fue intencional. Si la app
+    crashea (access violation, etc.) este archivo NO se escribe, y por eso el
+    vigilante sabe que debe relanzarla."""
+    try:
+        with open(RUTA_MARCADOR, "w", encoding="utf-8") as f:
+            f.write("ok")
+    except Exception as exc:
+        log_error("marcar_cierre_limpio", exc)
+
+
+def log_error(origen, exc=None):
+    """Anexa un error al log con fecha/hora y de que hilo vino."""
+    import traceback
+    ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(RUTA_LOG, "a", encoding="utf-8") as f:
+        f.write(f"\n===== {ahora} | {origen} =====\n")
+        if exc is not None:
+            f.write("".join(traceback.format_exception(exc)))
+        else:
+            f.write(traceback.format_exc())
+        f.flush()
+
+
+def log_nota(msg):
+    """Anota una linea informativa (no es un error), para diagnostico."""
+    ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(RUTA_LOG, "a", encoding="utf-8") as f:
+        f.write(f"{ahora} | NOTA | {msg}\n")
+        f.flush()
 
 # --- 1) Decirle a Windows donde estan los DLLs de CUDA (cuBLAS, cuDNN, etc.) ---
 # faster-whisper es C++ por dentro y busca estos DLLs en el PATH, no basta add_dll_directory.
@@ -41,6 +85,7 @@ class Estado:
         self.grabando = False
         self.frames = []
         self.stream = None
+        self.sr_captura = SAMPLE_RATE  # tasa real a la que graba el micro (se ajusta al iniciar)
         self.modelo = None
         self.icono = None         # icono en la bandeja del sistema
         self.ui = queue.Queue()   # mensajes hacia el aviso flotante
@@ -66,16 +111,22 @@ class Aviso:
     def mostrar(self, texto, color):
         self.label.config(text=texto, bg=color)
         self.win.configure(bg=color)
-        self.win.deiconify()
-        self.win.update()  # render completo ANTES de medir, si no el tamano sale mal
-        w = self.win.winfo_width()
-        h = self.win.winfo_height()
+        # Medimos el tamano que PIDE el contenido (fiable aunque la ventana no se haya
+        # dibujado todavia, a diferencia de winfo_width que puede devolver 0).
+        self.win.update_idletasks()
+        w = self.label.winfo_reqwidth()
+        h = self.label.winfo_reqheight()
         sw = self.win.winfo_screenwidth()
         sh = self.win.winfo_screenheight()
-        # esquina inferior derecha, sin salirse de la pantalla
-        x = max(0, sw - w - 30)
-        y = max(0, sh - h - 80)
-        self.win.geometry(f"+{x}+{y}")
+        # Centrado horizontal, y un poco mas abajo de la mitad de la pantalla.
+        # POSICION_VERTICAL: 0.50 = mitad exacta, 0.60 = un poco mas abajo (ajustable).
+        POSICION_VERTICAL = 0.60
+        x = max(0, (sw - w) // 2)
+        y = max(0, int(sh * POSICION_VERTICAL) - (h // 2))
+        # Fijamos tamano Y posicion juntos, ANTES de mostrarla, para que no aparezca
+        # primero en la esquina y despues salte.
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        self.win.deiconify()
         self.win.lift()
         self.win.attributes("-topmost", True)
 
@@ -84,16 +135,47 @@ class Aviso:
 
 
 # --- 3) Grabacion de audio ---
+def _tasa_nativa():
+    """Frecuencia nativa del micro por defecto. Pedirle al micro su tasa real
+    (ej. 44100) y NO 16000 directo: con MME en Windows, pedir una tasa distinta
+    a la nativa entrega audio degradado y Whisper transcribe basura."""
+    try:
+        idx = sd.default.device[0]            # indice del dispositivo de entrada
+        info = sd.query_devices(idx)
+        return int(info["default_samplerate"])
+    except Exception as exc:
+        log_error("tasa_nativa", exc)
+        return 44100
+
+
+def _resample(audio, sr_in, sr_out):
+    """Convierte la tasa de muestreo por interpolacion lineal. Whisper trabaja a
+    16kHz, asi que llevamos lo grabado (tasa nativa) a 16kHz antes de transcribir."""
+    if sr_in == sr_out or len(audio) == 0:
+        return audio
+    n_out = int(len(audio) * sr_out / sr_in)
+    x_old = np.linspace(0.0, 1.0, len(audio), endpoint=False)
+    x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+    return np.interp(x_new, x_old, audio).astype(np.float32)
+
+
 def _audio_callback(indata, frames, tiempo, status):
-    if estado.grabando:
-        estado.frames.append(indata.copy())
+    if status:
+        # overflow/underrun del audio: lo dejamos anotado, puede ser pista del crash.
+        log_error(f"audio_callback status: {status}")
+    try:
+        if estado.grabando:
+            estado.frames.append(indata.copy())
+    except Exception as exc:
+        log_error("audio_callback", exc)
 
 
 def empezar_a_grabar():
     estado.frames = []
     estado.grabando = True
+    estado.sr_captura = _tasa_nativa()   # grabamos a la tasa real del micro
     estado.stream = sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+        samplerate=estado.sr_captura, channels=1, dtype="float32",
         callback=_audio_callback
     )
     estado.stream.start()
@@ -112,29 +194,46 @@ def cortar_y_transcribir():
 
 
 def _worker_transcribir():
-    if not estado.frames:
+    try:
+        if not estado.frames:
+            estado.ui.put(("ocultar", None))
+            return
+        audio = np.concatenate(estado.frames, axis=0).flatten()
+        # Lo grabado viene a la tasa nativa del micro -> lo llevamos a los 16kHz
+        # que necesita Whisper.
+        audio = _resample(audio, estado.sr_captura, SAMPLE_RATE)
+        segundos = len(audio) / SAMPLE_RATE
+        # vad_filter descarta los tramos sin voz -> evita las alucinaciones tipo
+        # "Gracias por ver el video" que Whisper inventa con el silencio.
+        segmentos, _info = estado.modelo.transcribe(
+            audio,
+            language=IDIOMA,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=500),
+            condition_on_previous_text=False,
+        )
+        # Iteramos a lista para poder medir cuanto cubrio el VAD vs el audio total.
+        segs = list(segmentos)
+        texto = "".join(s.text for s in segs).strip()
+        fin_voz = segs[-1].end if segs else 0.0
+        log_nota(
+            f"audio={segundos:.1f}s | segmentos={len(segs)} | "
+            f"ultima_voz_en={fin_voz:.1f}s | chars={len(texto)}"
+        )
+
+        if texto:
+            _pegar(texto)
+            estado.ui.put(("mostrar", ("✅  Listo", "#27ae60")))
+        else:
+            estado.ui.put(("mostrar", ("🤔  No se escucho nada", "#7f8c8d")))
+
+        time.sleep(1.3)
         estado.ui.put(("ocultar", None))
-        return
-    audio = np.concatenate(estado.frames, axis=0).flatten()
-    # vad_filter descarta los tramos sin voz -> evita las alucinaciones tipo
-    # "Gracias por ver el video" que Whisper inventa con el silencio.
-    segmentos, _info = estado.modelo.transcribe(
-        audio,
-        language=IDIOMA,
-        vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=500),
-        condition_on_previous_text=False,
-    )
-    texto = "".join(seg.text for seg in segmentos).strip()
-
-    if texto:
-        _pegar(texto)
-        estado.ui.put(("mostrar", ("✅  Listo", "#27ae60")))
-    else:
-        estado.ui.put(("mostrar", ("🤔  No se escucho nada", "#7f8c8d")))
-
-    time.sleep(1.3)
-    estado.ui.put(("ocultar", None))
+    except Exception as exc:
+        log_error("worker_transcribir", exc)
+        estado.ui.put(("mostrar", ("⚠️  Error al transcribir", "#c0392b")))
+        time.sleep(1.5)
+        estado.ui.put(("ocultar", None))
 
 
 # --- 4) Pegar el texto donde este el cursor ---
@@ -154,12 +253,17 @@ def _pegar(texto):
         pass
 
 
-# --- 5) El atajo Ctrl+H (toggle) ---
+# --- 5) El atajo F8 (toggle) ---
 def alternar():
-    if not estado.grabando:
-        empezar_a_grabar()
-    else:
-        cortar_y_transcribir()
+    try:
+        if not estado.grabando:
+            empezar_a_grabar()
+        else:
+            cortar_y_transcribir()
+    except Exception as exc:
+        log_error("alternar/hotkey", exc)
+        estado.grabando = False
+        estado.ui.put(("mostrar", ("⚠️  Error con el audio", "#c0392b")))
 
 
 def salir():
@@ -177,12 +281,16 @@ def revisar_cola(root, aviso):
             elif cmd == "ocultar":
                 aviso.ocultar()
             elif cmd == "salir":
+                marcar_cierre_limpio()   # avisa al vigilante: esto es a proposito
                 if estado.icono is not None:
                     estado.icono.stop()
                 root.quit()
                 return
     except queue.Empty:
         pass
+    except Exception as exc:
+        # Un error dibujando el aviso no debe matar el loop de tkinter.
+        log_error("revisar_cola/tkinter", exc)
     root.after(80, lambda: revisar_cola(root, aviso))
 
 
@@ -205,13 +313,16 @@ def _iniciar_tray():
 
     menu = pystray.Menu(
         pystray.MenuItem("Dictado por voz — activo", None, enabled=False),
-        pystray.MenuItem("Atajo: Ctrl + Alt + H", None, enabled=False),
+        pystray.MenuItem("Atajo: F8", None, enabled=False),
         pystray.MenuItem("Salir", _on_salir),
     )
     estado.icono = pystray.Icon(
-        "dictado", _crear_imagen_icono(), "Dictado por voz (Ctrl+Alt+H)", menu
+        "dictado", _crear_imagen_icono(), "Dictado por voz (F8)", menu
     )
-    estado.icono.run()
+    try:
+        estado.icono.run()
+    except Exception as exc:
+        log_error("tray/pystray", exc)
 
 
 def main():
@@ -223,7 +334,7 @@ def main():
     root.withdraw()  # no queremos la ventana raiz, solo el aviso flotante
     aviso = Aviso(root)
 
-    keyboard.add_hotkey("ctrl+alt+h", alternar)
+    keyboard.add_hotkey("f8", alternar)
     keyboard.add_hotkey("ctrl+alt+q", salir)
 
     # icono en la bandeja, en su propio hilo
@@ -231,7 +342,7 @@ def main():
 
     print("=" * 50)
     print("  DICTADO ACTIVO")
-    print("  Ctrl + Alt + H  -> grabar / cortar y pegar")
+    print("  F8              -> grabar / cortar y pegar")
     print("  Ctrl + Alt + Q  -> salir")
     print("=" * 50)
 
@@ -243,13 +354,24 @@ def main():
 if __name__ == "__main__":
     # Como corremos sin consola (pythonw), guardamos cualquier crash en un archivo
     # para poder leerlo despues.
+
+    # 1) faulthandler: caza crashes NATIVOS (segfault de CUDA, PortAudio) que se
+    #    saltan los try/except de Python. Dejamos el archivo abierto toda la vida
+    #    del proceso para que alcance a escribir el traceback al morir.
+    _f_fault = open(RUTA_LOG, "a", encoding="utf-8")
+    _f_fault.write(
+        f"\n##### arranque {datetime.datetime.now():%Y-%m-%d %H:%M:%S} #####\n"
+    )
+    _f_fault.flush()
+    faulthandler.enable(file=_f_fault, all_threads=True)
+
+    # 2) Red global para excepciones no manejadas en CUALQUIER hilo daemon.
+    def _hilo_excepthook(args):
+        log_error(f"hilo no manejado: {args.thread.name}", args.exc_value)
+    threading.excepthook = _hilo_excepthook
+
     try:
         main()
-    except Exception:
-        import traceback
-        ruta_log = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), "error_log.txt"
-        )
-        with open(ruta_log, "w", encoding="utf-8") as f:
-            f.write(traceback.format_exc())
+    except Exception as exc:
+        log_error("main", exc)
         raise

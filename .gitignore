@@ -9,7 +9,15 @@ __pycache__/
 
 # Logs y temporales del proyecto
 error_log.txt
+watchdog_log.txt
+cierre_limpio.flag
 mic_preview.png
+
+# Audios de prueba del diagnostico de microfono
+*.wav
+
+# Notas internas de contexto (solo local, no se publican)
+CLAUDE.md
 
 # Modelos de Whisper (se descargan solos la primera vez, pesan mucho)
 *.bin
