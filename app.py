@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import queue
+import ctypes
 import threading
 import datetime
 import faulthandler
@@ -24,14 +25,36 @@ RUTA_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "error_log.t
 # revivir la app: si NO existe, fue un crash y la vuelve a levantar.
 RUTA_MARCADOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cierre_limpio.flag")
 
+# Candado de instancia unica para la app (la pieza que toca la GPU). Doble red
+# por si alguna vez se lanza app.py dos veces: la segunda rebota sin tocar nada.
+NOMBRE_MUTEX_APP = "DictadoVozLocal_App_SICS"
 
-def marcar_cierre_limpio():
+
+def _tomar_candado(nombre):
+    """Mutex con nombre. Devuelve el handle si lo logra, o None si YA hay otra
+    instancia. Mantener vivo el handle todo el proceso. Se lee el error con
+    use_last_error/get_last_error (windll.GetLastError NO es fiable en ctypes)."""
+    ERROR_ALREADY_EXISTS = 183
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    handle = k32.CreateMutexW(None, False, nombre)
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        return None
+    return handle
+
+
+def marcar_cierre_limpio(motivo="?"):
     """Deja en disco la senal de que el cierre fue intencional. Si la app
     crashea (access violation, etc.) este archivo NO se escribe, y por eso el
-    vigilante sabe que debe relanzarla."""
+    vigilante sabe que debe relanzarla. Guardamos el MOTIVO (Ctrl+Alt+Q, menu,
+    etc.) y la hora: asi, si despues vemos un 'cierre limpio' sospechoso, sabemos
+    si fue de verdad intencional o un trigger raro."""
+    ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         with open(RUTA_MARCADOR, "w", encoding="utf-8") as f:
-            f.write("ok")
+            f.write(f"{motivo} | {ahora}")
+        log_nota(f"cierre intencional pedido (motivo={motivo})")
     except Exception as exc:
         log_error("marcar_cierre_limpio", exc)
 
@@ -267,7 +290,23 @@ def alternar():
 
 
 def salir():
-    estado.ui.put(("salir", None))
+    estado.ui.put(("salir", "Ctrl+Alt+Q"))
+
+
+# --- Latido: deja en disco la hora cada pocos segundos. Si la app muere de golpe
+# (crash duro o suspension del PC), el ultimo latido marca el minuto exacto en que
+# dejo de vivir, sin depender de que alcance a loguear nada al morir. ---
+RUTA_LATIDO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "latido.txt")
+
+
+def _latido():
+    while True:
+        try:
+            with open(RUTA_LATIDO, "w", encoding="utf-8") as f:
+                f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            pass
+        time.sleep(30)
 
 
 # --- 6) Loop que revisa la cola y actualiza el aviso (corre en el hilo de tkinter) ---
@@ -281,7 +320,7 @@ def revisar_cola(root, aviso):
             elif cmd == "ocultar":
                 aviso.ocultar()
             elif cmd == "salir":
-                marcar_cierre_limpio()   # avisa al vigilante: esto es a proposito
+                marcar_cierre_limpio(dato or "?")   # avisa al vigilante: esto es a proposito
                 if estado.icono is not None:
                     estado.icono.stop()
                 root.quit()
@@ -309,7 +348,7 @@ def _crear_imagen_icono():
 
 def _iniciar_tray():
     def _on_salir(icon, item):
-        estado.ui.put(("salir", None))
+        estado.ui.put(("salir", "menu bandeja"))
 
     menu = pystray.Menu(
         pystray.MenuItem("Dictado por voz — activo", None, enabled=False),
@@ -340,6 +379,9 @@ def main():
     # icono en la bandeja, en su propio hilo
     threading.Thread(target=_iniciar_tray, daemon=True).start()
 
+    # latido en su propio hilo: marca en disco que la app sigue viva
+    threading.Thread(target=_latido, daemon=True).start()
+
     print("=" * 50)
     print("  DICTADO ACTIVO")
     print("  F8              -> grabar / cortar y pegar")
@@ -352,6 +394,14 @@ def main():
 
 
 if __name__ == "__main__":
+    # Candado de instancia unica: si YA hay otra app viva tocando la GPU, esta
+    # sobra. Salimos en silencio SIN escribir el marcador de cierre limpio (para
+    # no confundir al vigilante de la instancia legitima). Guardamos el handle a
+    # nivel modulo para que el GC no lo libere y suelte el candado.
+    _CANDADO_APP = _tomar_candado(NOMBRE_MUTEX_APP)
+    if _CANDADO_APP is None:
+        sys.exit(0)
+
     # Como corremos sin consola (pythonw), guardamos cualquier crash en un archivo
     # para poder leerlo despues.
 

@@ -11,6 +11,7 @@ __pycache__/
 error_log.txt
 watchdog_log.txt
 cierre_limpio.flag
+latido.txt
 mic_preview.png
 
 # Audios de prueba del diagnostico de microfono
