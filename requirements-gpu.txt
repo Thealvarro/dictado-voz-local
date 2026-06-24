@@ -1,0 +1,10 @@
+# Aceleracion por GPU NVIDIA (opcional). Instalar SOLO si tienes una tarjeta
+# NVIDIA con CUDA y quieres que la transcripcion vuele:
+#   pip install -r requirements-gpu.txt
+#
+# Son las librerias CUDA (cuBLAS, cuDNN, runtime) que faster-whisper necesita
+# para correr en GPU en Windows. Sin esto la app funciona igual, pero en CPU.
+# OJO: faster-whisper NO aprovecha GPUs AMD ni Intel; estas son solo para NVIDIA.
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.23.2.1
+nvidia-cuda-runtime-cu12==12.9.79

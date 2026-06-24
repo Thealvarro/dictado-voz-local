@@ -1,5 +1,10 @@
 # Dependencias del proyecto. Instalar con:
 #   pip install -r requirements.txt
+#
+# Esto deja la app funcionando en CPU en CUALQUIER PC/notebook.
+# Si tienes GPU NVIDIA y quieres acelerar, instala ademas:
+#   pip install -r requirements-gpu.txt
+# (la app detecta sola si hay GPU; sin esos paquetes corre en CPU).
 
 # --- Motor de transcripcion (Whisper optimizado) ---
 faster-whisper==1.2.1
@@ -14,8 +19,4 @@ numpy==2.4.6
 pystray==0.19.5
 pillow==12.2.0
 
-# --- Librerias CUDA para usar la GPU NVIDIA (cuBLAS, cuDNN, runtime) ---
-# Necesarias para que faster-whisper corra en GPU en Windows.
-nvidia-cublas-cu12==12.9.2.10
-nvidia-cudnn-cu12==9.23.2.1
-nvidia-cuda-runtime-cu12==12.9.79
+# Las librerias CUDA (solo GPU NVIDIA) se movieron a requirements-gpu.txt.

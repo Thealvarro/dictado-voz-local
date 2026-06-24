@@ -99,8 +99,15 @@ from faster_whisper import WhisperModel
 
 # --- Configuracion ---
 SAMPLE_RATE = 16000      # Whisper trabaja a 16kHz
-MODELO = "medium"        # cabe comodo en los 6GB de la 3060
 IDIOMA = "es"
+
+# Backend segun el hardware (se elige solo en runtime, ver _elegir_backend):
+# - Con GPU NVIDIA (CUDA): modelo grande y float16 -> rapido y alta calidad.
+# - Sin GPU NVIDIA (cualquier PC/notebook): CPU con int8 y un modelo mas chico
+#   para que sea usable. OJO: faster-whisper NO aprovecha GPUs AMD/Intel; en esas
+#   maquinas tambien va por CPU.
+GPU_MODELO, GPU_COMPUTE = "medium", "float16"
+CPU_MODELO, CPU_COMPUTE = "small", "int8"
 
 # --- Estado compartido ---
 class Estado:
@@ -364,9 +371,34 @@ def _iniciar_tray():
         log_error("tray/pystray", exc)
 
 
+def _elegir_backend():
+    """Decide si transcribir en GPU NVIDIA o en CPU. Devuelve (device, modelo,
+    compute_type). Usa ctranslate2 (ya viene con faster-whisper) para contar GPUs
+    CUDA sin depender de torch. Si no hay GPU NVIDIA utilizable -> CPU."""
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            return ("cuda", GPU_MODELO, GPU_COMPUTE)
+    except Exception as exc:
+        log_error("deteccion_gpu", exc)
+    return ("cpu", CPU_MODELO, CPU_COMPUTE)
+
+
 def main():
-    print("Cargando modelo en la GPU (unos segundos)...")
-    estado.modelo = WhisperModel(MODELO, device="cuda", compute_type="float16")
+    device, modelo, compute = _elegir_backend()
+    print(f"Cargando modelo '{modelo}' en {device.upper()} (unos segundos)...")
+    try:
+        estado.modelo = WhisperModel(modelo, device=device, compute_type=compute)
+    except Exception as exc:
+        # La GPU se detecto pero fallo al cargar (DLLs de CUDA, poca VRAM, etc.).
+        # En vez de morir, caemos a CPU para que la app igual funcione.
+        if device == "cuda":
+            log_error("carga GPU fallo, caigo a CPU", exc)
+            device, modelo, compute = ("cpu", CPU_MODELO, CPU_COMPUTE)
+            estado.modelo = WhisperModel(modelo, device=device, compute_type=compute)
+        else:
+            raise
+    log_nota(f"backend: {device} | modelo={modelo} | compute={compute}")
     print("Modelo listo.")
 
     root = tk.Tk()
